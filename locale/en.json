@@ -1,0 +1,7 @@
+{
+  "meta": {
+    "title": "Forced Chinese Reasoning",
+    "description": "Keeps every model's internal reasoning in Simplified Chinese, including subagents. Whitelisted terms, code, and math symbols are not counted as English; English or repeated reasoning triggers a reminder and an automatic retry. Rules are injected through systemPrompt and apply only to the reasoning produced in the current request. Manage the whitelist under Settings > Forced Chinese Reasoning or with /zh-white add|remove|list <term>.",
+    "detail": "docs/DETAIL.md"
+  }
+}

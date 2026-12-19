@@ -1,0 +1,24 @@
+# Dependencies
+node_modules/
+
+# Runtime / local state
+plugin-data/
+*.log
+runtime.log
+
+# Editor / OS
+.DS_Store
+Thumbs.db
+.idea/
+.vscode/
+*.swp
+
+# Environment / secrets
+.env
+.env.*
+*.local
+
+# Temporary
+tmp/
+.tmp/
+*.tmp
