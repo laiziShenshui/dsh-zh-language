@@ -6,7 +6,7 @@
 - **纠正行为，不改写内容**：只约束本次请求新产生的内心思考，不改动对话内容，也不替代内容审查。
 - **配置即生效**：规则通过 `systemPrompt` 注入，禁用插件后规则与提醒随之消失，不残留。
 
-> 版本 `1.1.0` · MIT License
+> 版本 `1.1.1` · MIT License
 
 ## 目录
 
@@ -378,7 +378,7 @@ node test/guard.test.mjs
 - **全模型与配置 API**：规则文案、忽略 `onlyModels`、关闭后恢复过滤、用户配置叠加、GET/POST `/api/zh-language/config` 保存即生效。
 - **兼容性与健壮性**：Cordis 严格 `inject` 下可选服务安全读取、服务缺失降级、白名单增删与持久化、自动发现插件/工具/命令/磁盘包名、`enabled=false` 等。
 
-当前回归：**127 passed, 0 failed**。
+当前回归：**131 passed, 0 failed**。
 
 ### 关键优化与修复记录
 
@@ -388,6 +388,22 @@ node test/guard.test.mjs
 - **误报门控收紧**：`ACTIVE_ENGLISH_MIN_OWN_SHARE` 提高至 0.5，并新增 `ownStopwords ≥ 2` 门槛；用 821 条真实 reasoning 校准后，英文为主的命中基本无损，中文主导的误判显著减少。
 - **其他模型强制纠正**：新增流式早停，并把询问不可用时的默认降级从 `remind` 改为 `interrupt`，`activeEnglishMaxRetries` 默认调为 2，非 DeepSeek 模型的英文思考也能被及时纠正。
 - **可选服务安全读取**：新增 `readOptionalService`，避免 Cordis 4 下对未声明服务直接取属性导致每个 turn 失败；询问失败转为降级，不再让整个 turn 报错。
+
+## 版本记录
+
+### 1.1.1（2026-12-20）
+
+**修复**
+
+- **设置页的专属分栏重新出现**：客户端插件此前用 `ctx.get('slots')` 取服务，服务尚未就绪时直接 `return`，导致「强制中文思考」分栏整体消失。现改为在插件定义里声明 `inject: ['slots']`，由 Cordis 在服务就绪后再调用 `apply`，分栏稳定注册。
+- **插件安装恢复正常**：profile 依赖原先指向已删除的 `@local/dsh-zh-reasoning-guard`，启动时报 `cannot resolve profile bundle`。依赖与 bundle 列表已改为 `@local/dsh-zh-language`，锁文件同步更新。
+
+**新增**
+
+- **循环思考自动删除**：流式思考里短周期重复（如「读取。执行。」反复出现）只保留第一次，后续副本不再下发；匹配忽略空白与标点差异，围栏代码块内不处理，单个流最多删除 `loopMaxStrips` 次，超过则中断并要求用简体中文重试。可用 `loopDetection: false` 关闭。
+- 新增配置项 `loopDetection`、`loopCycleChars`、`loopMinRepeats`、`loopGuardChars`、`loopMaxStrips`，并接入配置 API 与设置页。
+
+**验证**：回归 131 项全部通过。
 
 ## 已知限制
 

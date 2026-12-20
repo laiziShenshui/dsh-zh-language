@@ -321,12 +321,12 @@ window.__ModuleLoader__.load({
 
     return {
       name: '@local/dsh-zh-language',
+      // 声明 slots 依赖：Cordis 会在服务就绪后再调用 apply。此前用 ctx.get('slots')
+      // 在服务未就绪时直接 return，导致设置页的专属分栏整体消失。
+      inject: ['slots'],
       apply(ctx) {
-        // slots 不在 inject 列表里，必须用 ctx.get 安全获取（ctx.slots 会抛错）。
-        const slots = ctx.get('slots')
-        if (slots === undefined) return
-        slots.inject('settings.section', () =>
-          slots.register(
+        ctx.slots.inject('settings.section', () =>
+          ctx.slots.register(
             { name: 'settings.section', id: 'dsh-zh-language.settings', order: 60, label: '强制中文思考' },
             (props) => h(Section, { ...props }),
           ),
