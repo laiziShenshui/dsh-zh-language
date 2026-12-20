@@ -23,7 +23,6 @@
 - [设置页与配置 API](#设置页与配置-api)
 - [测试与回归](#测试与回归)
 - [已知限制](#已知限制)
-- [许可](#许可)
 
 ## 这个插件有什么用
 
@@ -415,7 +414,3 @@ node test/guard.test.mjs
 - 当 `maxRetries` 用尽仍违规时，本次请求会以错误结束（这是有意为之，避免无限重试）。
 - 主动英文检测覆盖 `reasoning-delta` 流式输出、整段 `reasoning` 块与（`activeEnglishCheckOutput: true` 时）最终文本输出，并在流结束时做汇总级复检；达到自动强制标准的英文思考在流式检查点即早停。询问用户依赖宿主的 `userQuestions` 服务与一个存活的 root agent；子代理场景下宿主会以 `DELEGATED_CALLER` / `CALLER_NOT_LIVE` 拒绝询问，此时同样自动强制中文重试；其余不可用原因按 `activeEnglishFallback` 降级（默认 `interrupt`）。
 - “引用”的判定门槛是**连续 ≥ 4 个英文词**与既有语料逐词一致；AI 在思考/回答里复述界面或提示词里的短英文标签（不足 4 个词）不会被判为引用，可能计入 AI 自主英文。若误报，可把 `activeEnglishMinChars` 调高，或把该标签加入 `allowedTerms`。
-
-## 许可
-
-[MIT](./LICENSE) · Copyright (c) 2026 深水
