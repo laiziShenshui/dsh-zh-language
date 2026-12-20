@@ -631,6 +631,46 @@ await test('省 token：数学/代码缓存不改变检测结论', () => {
   }
 })
 
+await test('省 token：句段扫描缓存与关闭时结果一致', () => {
+  const prose = '先检查配置项 config 与 token 的用法。Then read the file and run the test suite again to confirm. 最后再总结一遍结果。'
+  const window = `${prose}\n${prose}\n${prose}`
+  const allow = new Set(['config', 'token'])
+  const corpus = collectCorpusEnglishPhrases({ system: 'read the file and run the test suite' })
+  for (const key of ['enChars', 'cjk', 'enWords', 'maxRun', 'quotedChars', 'ownStopwords']) {
+    const on = analyzeEnglish(window, resolveConfig({ tokenSaver: true }), allow, corpus)[key]
+    const off = analyzeEnglish(window, resolveConfig({ tokenSaver: false }), allow, corpus)[key]
+    assert.equal(on, off)
+    const onActive = detectActiveEnglish(window, resolveConfig({ tokenSaver: true }), allow, corpus)[key]
+    const offActive = detectActiveEnglish(window, resolveConfig({ tokenSaver: false }), allow, corpus)[key]
+    assert.equal(onActive, offActive)
+  }
+})
+
+await test('省 token：段级缓存条数可配置', () => {
+  assert.equal(resolveConfig({}).tokenSaverSegmentEntries, 512)
+  assert.equal(resolveConfig({ tokenSaverSegmentEntries: 0 }).tokenSaverSegmentEntries, 0)
+  assert.equal(resolveConfig({ tokenSaverSegmentEntries: 99999 }).tokenSaverSegmentEntries, 8192)
+})
+
+await test('省 token：近似循环（只改几个字）也能识别并只保留一次', () => {
+  const cfg = resolveConfig({})
+  const head = '先读取文件内容。'
+  const unit = '我需要检查配置文件里的路径是否正确'
+  const near = '我需要检查配置文件里的路径是否错了'
+  const text = `${head}${unit}。${near}。`
+  assert.equal(analyzeLoop(text, cfg).violated, true)
+  assert.ok(stripLoopedTail(text, cfg).removed > 0)
+  // 严格模式（相似度 1）下近似副本不算循环
+  assert.equal(analyzeLoop(text, resolveConfig({ loopSimilarity: 1 })).violated, false)
+  assert.equal(stripLoopedTail(text, resolveConfig({ loopSimilarity: 1 })).removed, 0)
+})
+
+await test('省 token：日志合并写盘（logFlushMs 可配置）', () => {
+  assert.equal(resolveConfig({}).logFlushMs, 1000)
+  assert.equal(resolveConfig({ logFlushMs: 0 }).logFlushMs, 0)
+  assert.equal(resolveConfig({ logFlushMs: -5 }).logFlushMs, 0)
+})
+
 await test('多语言检测：纯中文不提醒', () => {
   const r = detectNonChineseLanguage('我先检查一下项目的结构和现有实现，再决定下一步修改哪些代码。', cfg)
   assert.equal(r.isNonChinese, false)

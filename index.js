@@ -313,6 +313,10 @@ const DEFAULTS = Object.freeze({
   loopGuardChars: 800,
   /** 单个流最多自动删除几次循环；超过后中断并请求重试。 */
   loopMaxStrips: 3,
+  /** 近似循环判定：相邻单元字符重合度达到该比例也视为循环并删除（1 表示只认完全相等）。 */
+  loopSimilarity: 0.85,
+  /** 近似循环判定要求的最小单元长度（太短的单元容易误判）。 */
+  loopSimilarityMinChars: 12,
   /** 每个 step 最多因强制提醒而重试多少次；超过后让本次请求以错误结束。 */
   maxRetries: 2,
   /**
@@ -431,6 +435,10 @@ const DEFAULTS = Object.freeze({
   tokenSaverCorpusEntries: 4,
   /** 省 token：数学 / 代码判定结果缓存条数（0 关闭）。 */
   tokenSaverDetectEntries: 256,
+  /** 省 token：同一句段在多个窗口里重复出现时，英文分析结果按句段缓存。 */
+  tokenSaverSegmentEntries: 512,
+  /** 省 token：运行日志写盘合并窗口（毫秒）；0 表示每条立即写盘。 */
+  logFlushMs: 1000,
 })
 
 // --- 英文停顿词（用于判定“非句首大写词是否像专有名词”） -------------------------
@@ -523,6 +531,8 @@ export function resolveConfig(raw) {
   cfg.loopMinRepeats = numberOr(input.loopMinRepeats, DEFAULTS.loopMinRepeats, 2, 20)
   cfg.loopGuardChars = numberOr(input.loopGuardChars, DEFAULTS.loopGuardChars, 50, 10000)
   cfg.loopMaxStrips = numberOr(input.loopMaxStrips, DEFAULTS.loopMaxStrips, 1, 20)
+  cfg.loopSimilarity = numberOr(input.loopSimilarity, DEFAULTS.loopSimilarity, 0.5, 1, false)
+  cfg.loopSimilarityMinChars = numberOr(input.loopSimilarityMinChars, DEFAULTS.loopSimilarityMinChars, 4, 500)
   cfg.maxRetries = numberOr(input.maxRetries, DEFAULTS.maxRetries, 0, 20)
   cfg.interveneMode = input.interveneMode === 'restart' || input.interveneMode === 'remind'
     ? input.interveneMode
@@ -577,6 +587,8 @@ export function resolveConfig(raw) {
   cfg.tokenSaver = boolOr(input.tokenSaver, DEFAULTS.tokenSaver)
   cfg.tokenSaverCorpusEntries = numberOr(input.tokenSaverCorpusEntries, DEFAULTS.tokenSaverCorpusEntries, 0, 64)
   cfg.tokenSaverDetectEntries = numberOr(input.tokenSaverDetectEntries, DEFAULTS.tokenSaverDetectEntries, 0, 4096)
+  cfg.tokenSaverSegmentEntries = numberOr(input.tokenSaverSegmentEntries, DEFAULTS.tokenSaverSegmentEntries, 0, 8192)
+  cfg.logFlushMs = numberOr(input.logFlushMs, DEFAULTS.logFlushMs, 0, 60000)
   return cfg
 }
 
@@ -1065,6 +1077,28 @@ function classifyEnglishToken(token, allowedSet, atSentenceStart, cfg) {
  * 视为“引用既有英文”，不计入 enChars，也不打断连续块；
  * 其余自然英文词才算 AI 自主产生。
  */
+/**
+ * 句段扫描缓存（省 token）：滑动窗口每前进一个检查间隔，窗口里绝大多数句段与上一次完全相同，
+ * 英文 token 分类却要对每个句段重做一遍。scanSegment 是纯函数，因此按「句段文本 + 白名单版本」
+ * 缓存结果即可；白名单内容不同则版本不同，不会串用。
+ */
+let segmentCacheStamp = 0
+let segmentCacheKey = ''
+function scanSegmentCached(segment, cfg, allowedSet, corpusPhrases) {
+  const limit = cfg?.tokenSaver === false ? 0 : (cfg?.tokenSaverSegmentEntries ?? 512)
+  if (!(limit > 0)) return scanSegment(segment, cfg, allowedSet, corpusPhrases)
+  const stamp = `${allowedSet.size}:${corpusPhrases ? corpusPhrases.size : 0}`
+  if (stamp !== segmentCacheKey) { segmentCacheStamp += 1; segmentCacheKey = stamp }
+  const key = `${segmentCacheStamp}\u0001${segment}`
+  const hit = segmentCache.get(key)
+  if (hit !== undefined) return hit
+  const result = scanSegment(segment, cfg, allowedSet, corpusPhrases)
+  segmentCache.set(key, result)
+  while (segmentCache.size > limit) segmentCache.delete(segmentCache.keys().next().value)
+  return result
+}
+const segmentCache = new Map()
+
 function scanSegment(segment, cfg, allowedSet, corpusPhrases) {
   let cjk = 0
   let atSentenceStart = true
@@ -1231,7 +1265,7 @@ export function analyzeEnglish(proseWindow, cfg, extraAllowedSet, corpusPhrases)
         if (mathSamples.length < 5) mathSamples.push(op)
       }
     }
-    const part = scanSegment(math.detected ? math.masked : segment, cfg, allowedSet, corpusPhrases)
+    const part = scanSegmentCached(math.detected ? math.masked : segment, cfg, allowedSet, corpusPhrases)
     enChars += part.enChars
     cjk += part.cjk
     enWords += part.enWords
@@ -1433,7 +1467,7 @@ export function detectActiveEnglish(proseWindow, cfg, extraAllowedSet, corpusPhr
         if (mathSamples.length < 5) mathSamples.push(op)
       }
     }
-    const part = scanSegment(math.detected ? math.masked : segment, cfg, allowedSet, corpusPhrases)
+    const part = scanSegmentCached(math.detected ? math.masked : segment, cfg, allowedSet, corpusPhrases)
     ownChars += part.enChars
     quotedChars += part.quotedChars
     ownWords += part.enWords
@@ -1681,6 +1715,7 @@ export function analyzeLoop(rawWindow, cfg) {
       if (ctext.slice(start, start + unitLen) !== unit) break
       count++
     }
+
     if (count >= minRepeats) {
       return {
         violated: true,
@@ -1696,7 +1731,40 @@ export function analyzeLoop(rawWindow, cfg) {
   if (rep.violated) {
     return { violated: true, mode: rep.mode, unit: rep.unit, count: rep.count, unitLen: 0 }
   }
+  // 近似循环（省 token）：模型常在循环里改几个字（换词、标点、数字），精确比较会漏掉，
+  // 整段重复继续流出、白烧 token。尾部两个归一化句子足够相似时同样按循环处理。
+  const near = nearestSentenceLoop(text, cfg)
+  if (near !== null) return near
   return { violated: false }
+}
+
+/**
+ * 相似度（0–1）：按较短串长度逐位比较，长度差计入惩罚。
+ * 只用于“近似循环”判定，不参与英文/重复统计。
+ */
+export function similarityRatio(a, b) {
+  const x = String(a ?? '')
+  const y = String(b ?? '')
+  const longest = Math.max(x.length, y.length)
+  if (longest === 0) return 1
+  const shortest = Math.min(x.length, y.length)
+  let same = 0
+  for (let i = 0; i < shortest; i++) if (x[i] === y[i]) same += 1
+  return same / longest
+}
+
+/** 尾部连续句子近似重复 → 循环结果；未命中返回 null。 */
+function nearestSentenceLoop(text, cfg) {
+  const threshold = cfg.loopSimilarity ?? 0.85
+  if (!(threshold < 1)) return null
+  const minChars = cfg.loopSimilarityMinChars ?? 12
+  const units = text.split(SENTENCE_SPLIT_RE).map(normalizeForRepeat).filter((u) => meaningfulChars(u) >= Math.max(2, cfg.loopCycleChars ?? 2))
+  if (units.length < 2) return null
+  const last = units[units.length - 1]
+  const prev = units[units.length - 2]
+  if (last.length < minChars || prev.length < minChars) return null
+  if (similarityRatio(prev, last) < threshold) return null
+  return { violated: true, mode: 'similar-sentences', unit: last.slice(0, 80), count: 2, unitLen: 0 }
 }
 
 /**
@@ -1748,8 +1816,13 @@ export function stripLoopedTail(text, cfg) {
   let i = total - 1
   while (i >= 0 && meaningfulChars(units[i]) < Math.max(2, cfg.loopCycleChars)) i--
   if (i < 0) return { removed: 0, text: str }
+  // 近似循环：默认相似度阈值下，相邻句子只要足够相似也算同一单元（与 analyzeLoop 一致）。
+  const threshold = cfg.loopSimilarity ?? 0.85
+  const minChars = cfg.loopSimilarityMinChars ?? 12
+  const sameUnit = (a, b) => a === b || (threshold < 1 && a.length >= minChars && b.length >= minChars
+    && similarityRatio(a, b) >= threshold)
   let runLen = 1
-  while (i - runLen >= 0 && units[i - runLen] === units[i]) runLen++
+  while (i - runLen >= 0 && sameUnit(units[i - runLen], units[i])) runLen++
   const need = Math.max(2, Math.min(cfg.repeatThreshold, cfg.loopMinRepeats))
   if (runLen < need) return { removed: 0, text: str }
   const firstIdx = i - runLen + 1
@@ -2012,7 +2085,18 @@ export function apply(ctx, rawConfig) {
    * 这份日志能直接说明插件是否命中、为何放行（例如询问用户不可用的原因）。
    */
   const RUNTIME_LOG_LIMIT = 512 * 1024
-  function appendRuntimeLog(level, message) {
+  /**
+   * 运行日志的合并写盘（省 token / 省 IO）：检测过程中的日志是诊断用的，
+   * 每条都 mkdir + stat + append 会在长思考里产生大量同步磁盘操作。
+   * 现在先攒在内存里，按 logFlushMs 合并成一次写入；进程退出时同步刷盘。
+   */
+  let runtimeLogPending = ''
+  let runtimeLogTimer = null
+  const flushRuntimeLog = () => {
+    runtimeLogTimer = null
+    const text = runtimeLogPending
+    runtimeLogPending = ''
+    if (text === '') return
     try {
       const configPath = configFile()
       if (configPath === null) return
@@ -2020,11 +2104,28 @@ export function apply(ctx, rawConfig) {
       const file = path.join(dir, 'runtime.log')
       fs.mkdirSync(dir, { recursive: true })
       try {
-        if (fs.statSync(file).size > RUNTIME_LOG_LIMIT) fs.renameSync(file, `${file}.old`)
+        if (fs.statSync(file).size + text.length > RUNTIME_LOG_LIMIT) fs.renameSync(file, `${file}.old`)
       } catch { /* 文件不存在或滚动失败 */ }
-      fs.appendFileSync(file, `${new Date(now()).toISOString()} [${level}] ${message}\n`, 'utf8')
+      fs.appendFileSync(file, text, 'utf8')
     } catch { /* 写盘失败不影响主流程 */ }
   }
+  function appendRuntimeLog(level, message) {
+    try {
+      runtimeLogPending += `${new Date(now()).toISOString()} [${level}] ${message}\n`
+      if (cfg.logFlushMs <= 0) { flushRuntimeLog(); return }
+      if (runtimeLogTimer === null) {
+        runtimeLogTimer = setTimeout(flushRuntimeLog, cfg.logFlushMs)
+        runtimeLogTimer.unref?.()
+      }
+    } catch { /* 写盘失败不影响主流程 */ }
+  }
+  // 每个宿主进程只挂一次 exit 刷盘，避免重复加载插件时堆叠监听器。
+  try {
+    if (typeof process === 'object' && process !== null && !process.__dshZhLanguageFlushHooked) {
+      process.__dshZhLanguageFlushHooked = true
+      process.once('exit', flushRuntimeLog)
+    }
+  } catch { /* 无 process 环境时跳过 */ }
   const log = (level, message) => {
     try {
       const logger = ctx?.logger
@@ -2218,8 +2319,14 @@ export function apply(ctx, rawConfig) {
     const sessionId = options.sessionId
     // 当前请求的模型名自动加入白名单（每次请求重新提取，无需持久化）
     const requestAllowSet = modelTermsFrom(options, cfg)
-    const merged = new Set([...discoveredSet, ...modelCatalogSet, ...requestAllowSet])
-    const effectiveAllowSet = merged
+    let effectiveAllowSet = new Set([...discoveredSet, ...modelCatalogSet, ...requestAllowSet])
+    let allowSetStamp = `${discoveredSet.size}|${modelCatalogSet.size}|${requestAllowSet.size}`
+    // 省 token：合并白名单只在动态部分变化时重建，同一 step 的多次检查复用同一份集合。
+    const dynamicStamp = `${discoveredSet.size}|${modelCatalogSet.size}|${requestAllowSet.size}`
+    if (dynamicStamp !== allowSetStamp) {
+      allowSetStamp = dynamicStamp
+      effectiveAllowSet = new Set([...discoveredSet, ...modelCatalogSet, ...requestAllowSet])
+    }
     // 既有语料的英文短语：用于区分“AI 主动用英文”与“环境带入的英文”。
     const corpusPhrases = collectCorpusEnglishPhrases(options, cfg)
 
