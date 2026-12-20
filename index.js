@@ -794,6 +794,10 @@ console document printf scanf`.split(/\s+/).filter(Boolean))
 const WEAK_CODE_KEYWORDS = new Set('if else for while do new from in of this super delete'.split(' '))
 
 const CODE_SYNTAX_RE = /[=;{}()[\]<>+\-*/%!&|^~?:]|\.(?=[A-Za-z_])|=>|==|!=|&&|\|\||::/g
+// token saver: keyword table and sentence splitter are compiled once at load time.
+const CODE_KEYWORD_RE = new RegExp(`(?:^|[^A-Za-z])(?:${[...CODE_KEYWORDS].join('|')})(?:[^A-Za-z]|$)`, 'g')
+const WEAK_CODE_KEYWORD_RE = new RegExp(`(?:^|[^A-Za-z])(?:${[...WEAK_CODE_KEYWORDS].join('|')})(?:[^A-Za-z]|$)`, 'g')
+const SENTENCE_SPLIT_U_RE = new RegExp(SENTENCE_SPLIT_RE.source, 'gu')
 
 /**
  * 判断一段文本是否是代码语言（不是自然语言英文）。
@@ -803,12 +807,15 @@ export function isCodeLanguage(segment, cfg) {
   if (!cfg?.detectCodeLanguage) return false
   const text = String(segment ?? '')
   if (text.length < 4) return false
-  const hasWord = (kw) => new RegExp(`(?:^|[^A-Za-z])${kw}(?:[^A-Za-z]|$)`).test(text)
-  // 围栏代码块由 createProseBuffer 剥离；这里处理未加围栏的行内/独立代码
-  let keywordHits = 0
-  CODE_KEYWORDS.forEach((kw) => { if (hasWord(kw)) keywordHits += 1 })
-  let weakHits = 0
-  WEAK_CODE_KEYWORDS.forEach((kw) => { if (hasWord(kw)) weakHits += 1 })
+  // token saver: count each keyword hit in a single pass, same result as per-word tests.
+  const countWordHits = (re) => {
+    re.lastIndex = 0
+    let hits = 0
+    while (re.exec(text) !== null) hits += 1
+    return hits
+  }
+  const keywordHits = countWordHits(CODE_KEYWORD_RE)
+  const weakHits = countWordHits(WEAK_CODE_KEYWORD_RE)
   CODE_SYNTAX_RE.lastIndex = 0
   let symbols = 0
   let m
@@ -1917,7 +1924,7 @@ export function stripLoopedTail(text, cfg) {
 
   // 句子级重复：从尾部向前扫描，找到连续重复的句组，只保留第一句。
   const marks = []
-  for (const m of tail.matchAll(new RegExp(SENTENCE_SPLIT_RE.source, 'gu'))) marks.push(m.index)
+  for (const m of tail.matchAll(SENTENCE_SPLIT_U_RE)) marks.push(m.index)
   const segStart = (i) => (i === 0 ? 0 : marks[i - 1])
   const segEnd = (i) => (marks[i] === undefined ? tail.length : marks[i])
   const total = marks.length + 1

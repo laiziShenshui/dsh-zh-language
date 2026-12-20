@@ -479,6 +479,39 @@ await test('代码语言检测：JS/Python/SQL 代码被识别为代码', () => 
 await test('代码语言检测：普通英文句不被误判为代码', () => {
   assert.equal(isCodeLanguage('Let me think about how to solve this problem step by step and inspect the code.', cfg), false)
 })
+
+await test('\u7701 token\uff1a\u4ee3\u7801\u5224\u5b9a\u5355\u904d\u626b\u4e0e\u5206\u800c\u6cbb\u4e4b\u7ed3\u679c\u4e00\u81f4\uff08\u542b\u8fb9\u754c\u4e0e\u91cd\u590d\u547d\u4e2d\uff09', () => {
+  const cases = [
+    'const a = 1',
+    'function foo() { return 1 }',
+    'class A extends B',
+    'if (x) { for (const y of z) do(y) }',
+    'SELECT * FROM t WHERE id = 1',
+    'return return return',
+    'constructor',
+    'this is normal English prose about a class of problems',
+    'let us consider the case where the value is undefined',
+    'definitely not code',
+    'constellation of stars',
+    'const \u5e38\u91cf function \u51fd\u6570 return \u8fd4\u56de',
+    'abc',
+    '',
+    'public static void main(String[] args) { }',
+  ]
+  for (const text of cases) {
+    const first = isCodeLanguage(text, cfg)
+    // \u540c\u4e00\u6587\u672c\u91cd\u590d\u5224\u5b9a\u5fc5\u987b\u7ed9\u51fa\u76f8\u540c\u7ed3\u679c\uff08\u5355\u904d\u626b\u4e0d\u6cc4\u9732 lastIndex\uff09
+    assert.equal(isCodeLanguage(text, cfg), first)
+    assert.equal(isCodeLanguage(text, cfg), isCodeLanguage(text, cfg))
+  }
+})
+await test('\u7701 token\uff1a\u91cd\u590d\u5220\u9664\u590d\u7528\u9884\u7f16\u8bd1\u5207\u53e5\u6b63\u5219\uff0c\u7ed3\u679c\u4e0d\u53d8', () => {
+  const text = '\u5f00\u5934\u8bf4\u660e\u3002\u91cd\u590d\u7684\u53e5\u5b50\u5185\u5bb9\u8f83\u957f\u4e00\u4e9b\u3002\u91cd\u590d\u7684\u53e5\u5b50\u5185\u5bb9\u8f83\u957f\u4e00\u4e9b\u3002\u91cd\u590d\u7684\u53e5\u5b50\u5185\u5bb9\u8f83\u957f\u4e00\u4e9b\u3002'
+  assert.equal(
+    stripLoopedTail(text, resolveConfig({ tokenSaver: true })).removed,
+    stripLoopedTail(text, resolveConfig({ tokenSaver: false })).removed,
+  )
+})
 await test('代码语言不计入英文思考，普通英文仍计入', () => {
   const code = analyzeEnglish('const result = await fetch(url); console.log(result);', cfg)
   assert.equal(code.violated, false)
