@@ -112,10 +112,11 @@ export const USER_CONFIG_KEYS = Object.freeze([
   'activeEnglishPolicy', 'activeEnglishMinChars', 'activeEnglishOwnRatio',
   'activeEnglishAskUser', 'activeEnglishCheckOutput', 'activeEnglishMaxRetries',
   'detectMath', 'mathMinSymbols',
+  'loopDetection', 'loopMinRepeats', 'loopMaxStrips',
 ])
 const USER_CONFIG_BOOL_KEYS = Object.freeze([
   'enabled', 'enforceAllModels', 'forceChineseThinking', 'autoReview',
-  'activeEnglishAskUser', 'activeEnglishCheckOutput', 'detectMath',
+  'activeEnglishAskUser', 'activeEnglishCheckOutput', 'detectMath', 'loopDetection',
 ])
 const USER_CONFIG_NUMBER_KEYS = Object.freeze({
   autoReviewForceOwnRatio: { min: 0, max: 1, integer: false },
@@ -124,6 +125,8 @@ const USER_CONFIG_NUMBER_KEYS = Object.freeze({
   activeEnglishOwnRatio: { min: 0, max: 1, integer: false },
   activeEnglishMaxRetries: { min: 0, max: 20, integer: true },
   mathMinSymbols: { min: 1, max: 1000, integer: true },
+  loopMinRepeats: { min: 2, max: 20, integer: true },
+  loopMaxStrips: { min: 1, max: 20, integer: true },
 })
 export const ACTIVE_ENGLISH_POLICIES = Object.freeze(['ask', 'force', 'allow'])
 
@@ -298,6 +301,16 @@ const DEFAULTS = Object.freeze({
   minRepeatUnitChars: 6,
   /** 连续重复检测时允许的最大重复单元长度。 */
   maxRepeatUnitChars: 300,
+  /** 是否启用循环思考的自动检测与删除（保留第一次出现，删除后续重复）。 */
+  loopDetection: true,
+  /** 循环单元的最少有效字符数，用于捕获“读取。执行。”这类短循环。 */
+  loopCycleChars: 2,
+  /** 判定为循环所需的最少重复次数，越小越早发现。 */
+  loopMinRepeats: 2,
+  /** 流式删除时在尾部保留多少字符暂不输出，避免误删尚未成型的单元。 */
+  loopGuardChars: 800,
+  /** 单个流最多自动删除几次循环；超过后中断并请求重试。 */
+  loopMaxStrips: 3,
   /** 每个 step 最多因强制提醒而重试多少次；超过后让本次请求以错误结束。 */
   maxRetries: 2,
   /**
@@ -478,6 +491,11 @@ export function resolveConfig(raw) {
   cfg.repeatWindowChars = numberOr(input.repeatWindowChars, DEFAULTS.repeatWindowChars, 100, 50000)
   cfg.minRepeatUnitChars = numberOr(input.minRepeatUnitChars, DEFAULTS.minRepeatUnitChars, 2, 500)
   cfg.maxRepeatUnitChars = numberOr(input.maxRepeatUnitChars, DEFAULTS.maxRepeatUnitChars, cfg.minRepeatUnitChars, 2000)
+  cfg.loopDetection = boolOr(input.loopDetection, DEFAULTS.loopDetection)
+  cfg.loopCycleChars = numberOr(input.loopCycleChars, DEFAULTS.loopCycleChars, 1, 500)
+  cfg.loopMinRepeats = numberOr(input.loopMinRepeats, DEFAULTS.loopMinRepeats, 2, 20)
+  cfg.loopGuardChars = numberOr(input.loopGuardChars, DEFAULTS.loopGuardChars, 50, 10000)
+  cfg.loopMaxStrips = numberOr(input.loopMaxStrips, DEFAULTS.loopMaxStrips, 1, 20)
   cfg.maxRetries = numberOr(input.maxRetries, DEFAULTS.maxRetries, 0, 20)
   cfg.interveneMode = input.interveneMode === 'restart' || input.interveneMode === 'remind'
     ? input.interveneMode
@@ -1521,6 +1539,126 @@ export function analyzeRepetition(rawWindow, cfg) {
   return { violated: false }
 }
 
+/**
+ * 循环思考检测：在既有重复判定之上额外支持“短周期循环”，
+ * 用于捕获“读取。执行。读取。执行。”这类以短句为周期反复出现的循环思考。
+ * 先按去空白的紧凑文本在尾部寻找同一单元的连续重复，命中即返回；
+ * 未命中再回退到句子级重复判定。
+ * @returns {{ violated: boolean, mode?: 'cycle'|'consecutive'|'sentences', unit?: string, count?: number, unitLen?: number }}
+ */
+export function analyzeLoop(rawWindow, cfg) {
+  const text = String(rawWindow ?? '')
+  const minRepeats = Math.max(2, cfg.loopMinRepeats ?? 2)
+  const minUnit = Math.max(1, cfg.loopCycleChars ?? 2)
+
+  // 去掉空白并建立紧凑坐标 → 原始坐标映射，使“读取。 执行。”与“读取。执行。”能对上，
+  // 同时删除时仍能精确定位原始字符区间。
+  const compact = []
+  const indexMap = []
+  for (let i = 0; i < text.length; i++) {
+    const ch = text[i]
+    // 只保留有意义的字符（字母/数字/汉字）：忽略空白与标点，
+    // 这样“读取。执行。”与“读取，执行！”这类标点微变的循环也能识别为同一单元。
+    if (!/[A-Za-z0-9\u3400-\u4dbf\u4e00-\u9fff]/.test(ch)) continue
+    compact.push(ch.toLowerCase())
+    indexMap.push(i)
+  }
+  const ctext = compact.join('')
+  const n = ctext.length
+  const maxUnit = Math.min(cfg.maxRepeatUnitChars, Math.floor(n / minRepeats))
+  for (let unitLen = minUnit; unitLen <= maxUnit; unitLen++) {
+    const unit = ctext.slice(n - unitLen)
+    if (meaningfulChars(unit) < Math.max(2, minUnit)) continue
+    let count = 1
+    for (let k = 1; ; k++) {
+      const start = n - unitLen * (k + 1)
+      if (start < 0) break
+      if (ctext.slice(start, start + unitLen) !== unit) break
+      count++
+    }
+    if (count >= minRepeats) {
+      return {
+        violated: true,
+        mode: unitLen < cfg.minRepeatUnitChars ? 'cycle' : 'consecutive',
+        unit,
+        count,
+        unitLen,
+      }
+    }
+  }
+
+  const rep = analyzeRepetition(text, cfg)
+  if (rep.violated) {
+    return { violated: true, mode: rep.mode, unit: rep.unit, count: rep.count, unitLen: 0 }
+  }
+  return { violated: false }
+}
+
+/**
+ * 删除思考文本尾部的循环重复，只保留第一次出现。
+ * @returns {{ removed: number, unit?: string, count?: number, mode?: string, text: string }}
+ */
+export function stripLoopedTail(text, cfg) {
+  const str = String(text ?? '')
+  const windowEnd = Math.min(cfg.repeatWindowChars, str.length)
+  const tail = str.slice(str.length - windowEnd)
+  const analysis = analyzeLoop(tail, cfg)
+  if (!analysis.violated) return { removed: 0, text: str }
+
+  if (analysis.unitLen > 0) {
+    // 短周期/连续重复：按紧凑坐标定位原始字符区间，删除多余副本，保留第一次。
+    const compact = []
+    const indexMap = []
+    for (let i = 0; i < tail.length; i++) {
+      const ch = tail[i]
+      if (!/[A-Za-z0-9\u3400-\u4dbf\u4e00-\u9fff]/.test(ch)) continue
+      compact.push(ch.toLowerCase())
+      indexMap.push(i)
+    }
+    const ctext = compact.join('')
+    const n = ctext.length
+    const firstCompactStart = n - analysis.unitLen * analysis.count
+    let keptEndRaw = indexMap[firstCompactStart + analysis.unitLen - 1] + 1
+    // 把保留单元后面的标点一并留下（单元本身只含有意义字符）。
+    while (keptEndRaw < tail.length && !/[A-Za-z0-9\u3400-\u4dbf\u4e00-\u9fff]/.test(tail[keptEndRaw])) keptEndRaw += 1
+    const removed = tail.length - keptEndRaw
+    if (removed <= 0) return { removed: 0, text: str }
+    return {
+      removed,
+      unit: analysis.unit,
+      count: analysis.count,
+      mode: analysis.mode,
+      text: str.slice(0, str.length - removed),
+    }
+  }
+
+  // 句子级重复：从尾部向前扫描，找到连续重复的句组，只保留第一句。
+  const marks = []
+  for (const m of tail.matchAll(new RegExp(SENTENCE_SPLIT_RE.source, 'gu'))) marks.push(m.index)
+  const segStart = (i) => (i === 0 ? 0 : marks[i - 1])
+  const segEnd = (i) => (marks[i] === undefined ? tail.length : marks[i])
+  const total = marks.length + 1
+  const units = []
+  for (let i = 0; i < total; i++) units.push(normalizeForRepeat(tail.slice(segStart(i), segEnd(i))))
+  let i = total - 1
+  while (i >= 0 && meaningfulChars(units[i]) < Math.max(2, cfg.loopCycleChars)) i--
+  if (i < 0) return { removed: 0, text: str }
+  let runLen = 1
+  while (i - runLen >= 0 && units[i - runLen] === units[i]) runLen++
+  const need = Math.max(2, Math.min(cfg.repeatThreshold, cfg.loopMinRepeats))
+  if (runLen < need) return { removed: 0, text: str }
+  const firstIdx = i - runLen + 1
+  const removed = tail.length - segEnd(firstIdx)
+  if (removed <= 0) return { removed: 0, text: str }
+  return {
+    removed,
+    unit: units[i],
+    count: runLen,
+    mode: 'sentences',
+    text: str.slice(0, str.length - removed),
+  }
+}
+
 // --- 提示文案 ----------------------------------------------------------------------
 function formatPercent(ratio) {
   return `${Math.round(ratio * 100)}%`
@@ -1618,6 +1756,9 @@ function createProseBuffer() {
     },
     current() {
       return prose + (inFence ? '' : pending)
+    },
+    inFence() {
+      return inFence
     },
   }
 }
@@ -1799,6 +1940,9 @@ export function apply(ctx, rawConfig) {
       activeEnglishMaxRetries: cfg.activeEnglishMaxRetries,
       detectMath: cfg.detectMath,
       mathMinSymbols: cfg.mathMinSymbols,
+      loopDetection: cfg.loopDetection,
+      loopMinRepeats: cfg.loopMinRepeats,
+      loopMaxStrips: cfg.loopMaxStrips,
     }
   }
 
@@ -1858,7 +2002,7 @@ export function apply(ctx, rawConfig) {
     let state = states.get(sessionId)
     if (state === undefined) {
       if (states.size >= 500) sweepStates()
-      state = { violations: [], consecutiveForced: 0, totalViolations: 0 }
+      state = { violations: [], consecutiveForced: 0, totalViolations: 0, loopStrips: 0 }
       states.set(sessionId, state)
     }
     return state
@@ -1982,6 +2126,9 @@ export function apply(ctx, rawConfig) {
       let activeEnglishHandled = false
       /** 本次流是否已记录过数学检测日志。 */
       let mathLogged = false
+      /** 循环思考删除：从该位置起的思考属于已确认的循环重复，不再下发，只保留第一次出现。 */
+      let suppressStart = -1
+      let suppressChunk = false
 
       const makeFailureChunk = (code, message) => ({
         type: 'finish',
@@ -1996,6 +2143,7 @@ export function apply(ctx, rawConfig) {
             break
           }
           const chunk = step.value
+          suppressChunk = false
 
           if (chunk !== null && chunk !== undefined && chunk.type === 'reasoning-delta' && typeof chunk.text === 'string') {
             const text = chunk.text
@@ -2003,6 +2151,29 @@ export function apply(ctx, rawConfig) {
             rawTail += text
             if (rawTail.length > cfg.repeatWindowChars * 2) rawTail = rawTail.slice(-cfg.repeatWindowChars)
             prose.append(text)
+            if (cfg.loopDetection && !prose.inFence()) {
+              const loopWindow = rawTail.slice(-cfg.repeatWindowChars)
+              const stripped = stripLoopedTail(loopWindow, cfg)
+              if (stripped.mode === 'cycle' && stripped.removed > 0) {
+                const suppressLen = stripped.removed
+                suppressStart = rawTail.length - suppressLen
+                suppressChunk = true
+                state.loopStrips = (state.loopStrips ?? 0) + 1
+                log('warn', `会话 ${sessionId} 检测到循环思考（${stripped.mode}，单元「${stripped.unit}」连续重复 ${stripped.count} 次），自动删除 ${suppressLen} 个字符，只保留一次`)
+                if (state.loopStrips >= cfg.loopMaxStrips) {
+                  pendingFailureChunk = makeFailureChunk(
+                    cfg.failureCode,
+                    `检测到循环思考：单元「${stripped.unit}」连续重复 ${stripped.count} 次。请立即停止重复，改用简体中文继续推进，不要重复之前的思考内容。`,
+                  )
+                  intervenedThisStream = true
+                  break
+                }
+                rawTail = rawTail.slice(0, Math.max(0, rawTail.length - suppressLen))
+              } else if (suppressStart >= 0) {
+                suppressStart = -1
+                suppressChunk = false
+              }
+            }
 
             if (totalChars >= cfg.minReasoningChars && totalChars - lastCheck >= cfg.checkIntervalChars) {
               lastCheck = totalChars
@@ -2117,9 +2288,10 @@ export function apply(ctx, rawConfig) {
           } else if (chunk !== null && chunk !== undefined && chunk.type === 'finish') {
             // 正常（非错误）结束：这一 step 的强制重试预算重置；违规记录保留用于后续自我约束
             if (chunk.reason?.kind !== 'error') state.consecutiveForced = 0
+            state.loopStrips = 0
           }
 
-          yield chunk
+          if (!suppressChunk) yield chunk
         }
       } finally {
         if (!closed) {
@@ -2475,6 +2647,7 @@ export function apply(ctx, rawConfig) {
       if (state !== undefined) {
         state.consecutiveForced = 0
         state.activeEnglishForced = 0
+        state.loopStrips = 0
         pruneViolations(state)
       }
     }

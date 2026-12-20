@@ -121,6 +121,9 @@ window.__ModuleLoader__.load({
             autoReviewMinCharFactor: Number(config.autoReviewMinCharFactor),
             detectMath: config.detectMath !== false,
             mathMinSymbols: Number(config.mathMinSymbols || 1),
+            loopDetection: config.loopDetection !== false,
+            loopMinRepeats: Number(config.loopMinRepeats || 2),
+            loopMaxStrips: Number(config.loopMaxStrips || 3),
           }
           const res = await fetch(CONFIG_API, {
             method: 'POST',
@@ -259,6 +262,14 @@ window.__ModuleLoader__.load({
                     onChange: (e) => updateConfig('detectMath', e.target.checked),
                   }),
                   '检测数学运算与符号（不计入英文）',
+                ),
+                h('label', { className: 'zg-label' },
+                  h('input', {
+                    type: 'checkbox',
+                    checked: cfg.loopDetection !== false,
+                    onChange: (e) => updateConfig('loopDetection', e.target.checked),
+                  }),
+                  '自动删除循环思考（只保留一次）',
                 ),
               ),
               h('div', { className: 'zg-row', key: 'actions' },

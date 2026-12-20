@@ -10,6 +10,8 @@ import {
   resolveConfig,
   analyzeEnglish,
   analyzeRepetition,
+  analyzeLoop,
+  stripLoopedTail,
   buildReminder,
   DEFAULT_ALLOWED_TERMS,
   discoverAllowTerms,
@@ -1860,5 +1862,53 @@ await test('汇总级检测：整段 reasoning 块（非 delta）同样能被发
   assert.equal(out.at(-1).reason.failure.code, 'ZH_ACTIVE_ENGLISH')
 })
 
+console.log('循环思考自动删除')
+await test('循环思考检测：短周期单元连续重复识别为 cycle 且只保留第一次', () => {
+  const c = resolveConfig({ loopMinRepeats: 2, minRepeatUnitChars: 6, repeatThreshold: 99 })
+  const text = '读取。执行。'.repeat(4)
+  const r = analyzeLoop(text, c)
+  assert.equal(r.violated, true)
+  assert.equal(r.mode, 'cycle')
+  assert.equal(r.count, 4)
+  const stripped = stripLoopedTail(text, c)
+  assert.ok(stripped.removed > 0)
+  assert.equal(stripped.text, '读取。执行。')
+})
+await test('循环思考：流内自动删除循环副本，只保留一次并记录告警', async () => {
+  const h = createHarness({ ...BASE_TEST_CONFIG, loopMinRepeats: 2, minRepeatUnitChars: 6, repeatThreshold: 99 })
+  const { out } = await runStream(h, { provider: 'p', model: 'm', sessionId: 's-loop' }, [
+    { type: 'reasoning-delta', index: 0, text: '读取。执行。' },
+    { type: 'reasoning-delta', index: 0, text: '读取。执行。' },
+    { type: 'reasoning-delta', index: 0, text: '读取。执行。' },
+    { type: 'finish', reason: { kind: 'stop' } },
+  ])
+  assert.equal(out.length, 2)
+  assert.equal(out[0].text, '读取。执行。')
+  assert.equal(out[1].reason.kind, 'stop')
+  assert.ok(h.logs.some(([level, msg]) => level === 'warn' && msg.includes('循环思考')))
+})
+await test('循环思考：关闭 loopDetection 后不删除循环副本', async () => {
+  const h = createHarness({ ...BASE_TEST_CONFIG, loopDetection: false, loopMinRepeats: 2, minRepeatUnitChars: 6, repeatThreshold: 99 })
+  const { out } = await runStream(h, { provider: 'p', model: 'm', sessionId: 's-loop-off' }, [
+    { type: 'reasoning-delta', index: 0, text: '读取。执行。' },
+    { type: 'reasoning-delta', index: 0, text: '读取。执行。' },
+    { type: 'reasoning-delta', index: 0, text: '读取。执行。' },
+    { type: 'finish', reason: { kind: 'stop' } },
+  ])
+  assert.equal(out.length, 4)
+})
+await test('循环思考：达到删除上限后中断并要求用简体中文重试', async () => {
+  const h = createHarness({ ...BASE_TEST_CONFIG, loopMinRepeats: 2, loopMaxStrips: 2, minRepeatUnitChars: 6, repeatThreshold: 99 })
+  const { out } = await runStream(h, { provider: 'p', model: 'm', sessionId: 's-loop-limit' }, [
+    { type: 'reasoning-delta', index: 0, text: '读取。执行。' },
+    { type: 'reasoning-delta', index: 0, text: '读取。执行。' },
+    { type: 'reasoning-delta', index: 0, text: '读取。执行。' },
+    { type: 'reasoning-delta', index: 0, text: '读取。执行。' },
+    { type: 'finish', reason: { kind: 'stop' } },
+  ])
+  const last = out.at(-1)
+  assert.equal(last.reason.kind, 'error')
+  assert.ok(last.reason.failure.message.includes('循环思考'))
+})
 console.log(`\n${passed} passed, ${failed} failed`)
 if (failed > 0) process.exit(1)
