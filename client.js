@@ -124,6 +124,7 @@ window.__ModuleLoader__.load({
             loopDetection: config.loopDetection !== false,
             loopMinRepeats: Number(config.loopMinRepeats || 2),
             loopMaxStrips: Number(config.loopMaxStrips || 3),
+            tokenSaver: config.tokenSaver !== false,
           }
           const res = await fetch(CONFIG_API, {
             method: 'POST',
@@ -270,6 +271,14 @@ window.__ModuleLoader__.load({
                     onChange: (e) => updateConfig('loopDetection', e.target.checked),
                   }),
                   '自动删除循环思考（只保留一次）',
+                ),
+                h('label', { className: 'zg-label' },
+                  h('input', {
+                    type: 'checkbox',
+                    checked: cfg.tokenSaver !== false,
+                    onChange: (e) => updateConfig('tokenSaver', e.target.checked),
+                  }),
+                  '省 token（缓存复用重复判定，不改结论）',
                 ),
               ),
               h('div', { className: 'zg-row', key: 'actions' },

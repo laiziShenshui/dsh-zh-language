@@ -1,7 +1,7 @@
 {
   "meta": {
     "title": "强制中文思考",
-    "description": "约束所有模型（含子代理）的内部思考使用简体中文，白名单术语、代码与数学符号不计入英文统计；检测到中文解释夹杂英文或重复句子时强制提醒并自动重新思考。规则经 systemPrompt 注入，仅作用于本次请求新增的 reasoning。可在「设置 → 强制中文思考」或 /zh-white add|remove|list <术语> 管理白名单。",
+    "description": "约束所有模型（含子代理）的内部思考使用简体中文，白名单术语、代码与数学符号不计入英文统计；检测到中文解释夹杂英文或重复句子时强制提醒并自动重新思考。规则经 systemPrompt 注入，仅作用于本次请求新增的 reasoning。内置省 token 机制：缓存复用既有语料 n-gram、数学/代码判定与静态规则文案，不改变判定结论。可在「设置 → 强制中文思考」或 /zh-white add|remove|list <术语> 管理白名单。",
     "detail": "docs/DETAIL.zh.md"
   }
 }

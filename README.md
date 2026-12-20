@@ -6,7 +6,7 @@
 - **纠正行为，不改写内容**：只约束本次请求新产生的内心思考，不改动对话内容，也不替代内容审查。
 - **配置即生效**：规则通过 `systemPrompt` 注入，禁用插件后规则与提醒随之消失，不残留。
 
-> 版本 `1.1.1` · MIT License
+> 版本 `1.2.0` · MIT License
 
 ## 目录
 
@@ -312,6 +312,9 @@
 | `activeEnglishCancelCode` | `ZH_ACTIVE_ENGLISH_CANCEL` | 用户主动取消时的 `failure.code`；该失败永不重试 |
 | `activeEnglishMaxRetries` | `2` | 主动英文强制重试上限（0–20），独立于 `maxRetries` |
 | `activeEnglishPolicy` | `ask` | 自动审理的持久策略：`ask` 拿不准时问用户；`force` 总是自动强制中文；`allow` 不再询问、默认放行（由设置页或询问选项保存，也可直接写在这里） |
+| `tokenSaver` | `true` | 省 token 机制：缓存复用既有语料 n-gram、数学/代码判定与静态规则文案，不改变任何判定结论；`false` 关闭 |
+| `tokenSaverCorpusEntries` | `4` | 既有语料 n-gram 集合的请求级缓存条数（0–64，0 关闭该缓存） |
+| `tokenSaverDetectEntries` | `256` | 数学/代码判定结果缓存条数（0–4096，0 关闭该缓存） |
 
 ## 安装与启用
 
@@ -389,6 +392,18 @@ node test/guard.test.mjs
 - **可选服务安全读取**：新增 `readOptionalService`，避免 Cordis 4 下对未声明服务直接取属性导致每个 turn 失败；询问失败转为降级，不再让整个 turn 报错。
 
 ## 版本记录
+
+### 1.2.0（2026-12-20）
+
+**新增**
+
+- **省 token 机制**（`tokenSaver`，默认开启）：
+  - 既有语料（系统提示词 / 用户消息 / 工具返回）的英文 n-gram 短语集合按请求缓存复用，同一 step 里多次检查不再重复构建；缓存条数由 `tokenSaverCorpusEntries` 控制（默认 4）。
+  - 数学运算与代码语言的判定结果按段落内容缓存，同一窗口反复检查时直接复用；缓存条数由 `tokenSaverDetectEntries` 控制（默认 256）。
+  - 静态规则文案（含白名单术语列表）在配置未变化时复用同一字符串，不再每次组装系统提示重复拼接。
+  - 以上缓存只复用纯函数的结果，不改变任何判定结论；设置页可一键关闭。
+
+**验证**：回归 134 项全部通过（新增 3 项省 token 回归）。
 
 ### 1.1.1（2026-12-20）
 

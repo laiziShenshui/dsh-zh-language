@@ -591,6 +591,46 @@ await test('用户配置：detectMath/mathMinSymbols 校验、读回与规则文
     assert.ok(!buildRuleText(resolveConfig({ detectMath: false })).includes('数学运算和数学符号'))
   } finally { resetUserConfig() }
 })
+await test('省 token：既有语料 n-gram 缓存复用（结果与不缓存一致）', () => {
+  const options = {
+    system: 'You are a helpful coding agent that edits files and runs commands.',
+    messages: [
+      { role: 'user', content: '请把 the quick brown fox jumps over the lazy dog 这句话翻译成中文。' },
+      { role: 'assistant', content: 'AI 自己以前的输出不应计入既有语料。' },
+    ],
+  }
+  const first = collectCorpusEnglishPhrases(options)
+  const second = collectCorpusEnglishPhrases(options)
+  // 缓存命中返回同一份集合（不可变，复用不改变判定）
+  assert.equal(first, second)
+  const uncached = collectCorpusEnglishPhrases(options, resolveConfig({ tokenSaver: false }))
+  assert.deepEqual([...first].sort(), [...uncached].sort())
+  // 内容变化 → 键变化 → 重新计算
+  const changed = { ...options, system: `${options.system} extra words here` }
+  const third = collectCorpusEnglishPhrases(changed)
+  assert.notEqual(third, first)
+})
+
+await test('省 token：tokenSaver 默认开启且可关闭，设置页 API 可保存', () => {
+  assert.equal(resolveConfig({}).tokenSaver, true)
+  assert.equal(resolveConfig({ tokenSaver: false }).tokenSaver, false)
+  assert.ok(USER_CONFIG_KEYS.includes('tokenSaver'))
+  const checked = validateUserConfigPatch({ tokenSaver: false })
+  assert.equal(checked.ok, true)
+  assert.deepEqual(checked.patch, { tokenSaver: false })
+})
+
+await test('省 token：数学/代码缓存不改变检测结论', () => {
+  const text = '先算 velocity = 12 / 3 再检查 const x = 1;'
+  for (const tokenSaver of [true, false]) {
+    const cfg = resolveConfig({ tokenSaver })
+    const r = analyzeEnglish(text, cfg, new Set(), collectCorpusEnglishPhrases({}, cfg))
+    const active = detectActiveEnglish(text, cfg, new Set(), collectCorpusEnglishPhrases({}, cfg))
+    assert.equal(r.enChars, 0)
+    assert.equal(active.active, false)
+  }
+})
+
 await test('多语言检测：纯中文不提醒', () => {
   const r = detectNonChineseLanguage('我先检查一下项目的结构和现有实现，再决定下一步修改哪些代码。', cfg)
   assert.equal(r.isNonChinese, false)

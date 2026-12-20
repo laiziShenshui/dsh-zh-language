@@ -113,10 +113,12 @@ export const USER_CONFIG_KEYS = Object.freeze([
   'activeEnglishAskUser', 'activeEnglishCheckOutput', 'activeEnglishMaxRetries',
   'detectMath', 'mathMinSymbols',
   'loopDetection', 'loopMinRepeats', 'loopMaxStrips',
+  'tokenSaver',
 ])
 const USER_CONFIG_BOOL_KEYS = Object.freeze([
   'enabled', 'enforceAllModels', 'forceChineseThinking', 'autoReview',
   'activeEnglishAskUser', 'activeEnglishCheckOutput', 'detectMath', 'loopDetection',
+  'tokenSaver',
 ])
 const USER_CONFIG_NUMBER_KEYS = Object.freeze({
   autoReviewForceOwnRatio: { min: 0, max: 1, integer: false },
@@ -420,6 +422,15 @@ const DEFAULTS = Object.freeze({
    * - 'allow'：不再询问，也不再强制（仅记录到审理记录）。
    */
   activeEnglishPolicy: 'ask',
+  /**
+   * 省 token 机制：复用重复的判定结果（既有语料 n-gram、数学/代码识别、静态规则文案），
+   * 不改变任何判定结论，只是避免同一窗口在同一轮检查里被反复扫描。
+   */
+  tokenSaver: true,
+  /** 省 token：既有语料英文 n-gram 集合的请求级缓存条数（0 关闭）。 */
+  tokenSaverCorpusEntries: 4,
+  /** 省 token：数学 / 代码判定结果缓存条数（0 关闭）。 */
+  tokenSaverDetectEntries: 256,
 })
 
 // --- 英文停顿词（用于判定“非句首大写词是否像专有名词”） -------------------------
@@ -473,6 +484,22 @@ function dedupe(list) {
 }
 
 /** 把宿主传入的原始 config 归一化成完整配置；非法/缺省字段回退默认值。 */
+/** 检测结果缓存：纯函数的重复计算（同一窗口反复检查）不改变结论，直接复用。 */
+function createResultCache(limit) {
+  const entries = new Map()
+  return {
+    limit,
+    get(key) { return entries.get(key) },
+    set(key, value) {
+      if (!(limit > 0)) return value
+      if (entries.has(key)) entries.delete(key)
+      entries.set(key, value)
+      while (entries.size > limit) entries.delete(entries.keys().next().value)
+      return value
+    },
+  }
+}
+
 export function resolveConfig(raw) {
   const input = raw && typeof raw === 'object' ? raw : {}
   const cfg = { ...DEFAULTS }
@@ -547,6 +574,9 @@ export function resolveConfig(raw) {
   cfg.activeEnglishPolicy = ACTIVE_ENGLISH_POLICIES.includes(input.activeEnglishPolicy)
     ? input.activeEnglishPolicy
     : DEFAULTS.activeEnglishPolicy
+  cfg.tokenSaver = boolOr(input.tokenSaver, DEFAULTS.tokenSaver)
+  cfg.tokenSaverCorpusEntries = numberOr(input.tokenSaverCorpusEntries, DEFAULTS.tokenSaverCorpusEntries, 0, 64)
+  cfg.tokenSaverDetectEntries = numberOr(input.tokenSaverDetectEntries, DEFAULTS.tokenSaverDetectEntries, 0, 4096)
   return cfg
 }
 
@@ -1128,6 +1158,35 @@ function scanSegment(segment, cfg, allowedSet, corpusPhrases) {
  * corpusPhrases（可选）是既有语料的英文 n-gram 集合；与语料逐词一致的连续片段
  * 会被判为“引用既有英文”，不计入 enChars，因此不会触发违规。
  */
+/**
+ * 单次分析内的数学 / 代码判定缓存：只对“纯函数 + 同一配置”的判定做记忆，
+ * 段落文本作为键，因此不会跨请求串味，也不改变任何结论。
+ */
+function analysisDetectCache(cfg) {
+  const enabled = cfg?.tokenSaver !== false
+  const limit = enabled ? (cfg?.tokenSaverDetectEntries ?? 256) : 0
+  return {
+    math: createResultCache(limit),
+    code: createResultCache(limit),
+  }
+}
+
+function cachedDetectMath(segment, cfg, cache) {
+  if (cache === undefined || !(cache.math.limit > 0)) return detectMath(segment, cfg)
+  const key = String(segment ?? '')
+  const hit = cache.math.get(key)
+  if (hit !== undefined) return hit
+  return cache.math.set(key, detectMath(segment, cfg))
+}
+
+function cachedIsCodeLanguage(text, cfg, cache) {
+  if (cache === undefined || !(cache.code.limit > 0)) return isCodeLanguage(text, cfg)
+  const key = String(text ?? '')
+  const hit = cache.code.get(key)
+  if (hit !== undefined) return hit
+  return cache.code.set(key, isCodeLanguage(text, cfg))
+}
+
 export function analyzeEnglish(proseWindow, cfg, extraAllowedSet, corpusPhrases) {
   const baseSet = allowedSetFor(cfg)
   // 合并自动发现的术语（不修改缓存里的基础白名单）
@@ -1151,13 +1210,15 @@ export function analyzeEnglish(proseWindow, cfg, extraAllowedSet, corpusPhrases)
   /** 引用既有语料的英文词（小写）。 */
   const quotedTokens = []
   let quotedChars = 0
+  const detectCache = analysisDetectCache(cfg)
   for (const segment of stripInline(proseWindow).split(SENTENCE_SPLIT_RE)) {
     // 数学运算与数学符号：只把数学片段从英文扫描中剔除，其余文字照常统计。
     // 先做数学检测再做代码语言判定：公式里的 + = ^ 等符号会让 isCodeLanguage 把整段
     // 英文句子误判为代码而整段跳过，从而绕过数学检测与日志；掩码掉数学部分后再判代码。
-    const math = detectMath(segment, cfg)
+    // 省 token：同一窗口会被反复检查，段落的数学 / 代码判定结果按内容缓存复用。
+    const math = cachedDetectMath(segment, cfg, detectCache)
     // 代码语言段不计入英文思考
-    if (isCodeLanguage(math.detected ? math.masked : segment, cfg)) {
+    if (cachedIsCodeLanguage(math.detected ? math.masked : segment, cfg, detectCache)) {
       skippedCodeSegments += 1
       continue
     }
@@ -1239,7 +1300,50 @@ export function analyzeEnglish(proseWindow, cfg, extraAllowedSet, corpusPhrases)
  *
  * 返回 Set<空格连接的短语>。
  */
-export function collectCorpusEnglishPhrases(options) {
+/**
+ * 既有语料 n-gram 的请求级缓存（省 token）：同一请求在一次 step 里会被检查很多次，
+ * 每次重新对整段系统提示词 / 工具返回建 n-gram 是纯浪费。键是语料文本的轻量指纹，
+ * 值是不可变的短语集合；命中时直接复用，不改变判定结果。
+ */
+const corpusPhraseCache = new Map()
+
+function corpusCacheKey(options) {
+  const messages = Array.isArray(options?.messages) ? options.messages : []
+  let key = `s${String(options?.system ?? '').length}`
+  for (const message of messages) {
+    if (message === null || typeof message !== 'object') continue
+    if (message.role === 'assistant') continue
+    const content = message.content
+    if (typeof content === 'string') { key += `|${message.role}:${content.length}`; continue }
+    if (!Array.isArray(content)) continue
+    for (const block of content) {
+      if (block === null || typeof block !== 'object') continue
+      if (typeof block.text === 'string') key += `|${message.role}:${block.text.length}`
+      else if (Array.isArray(block.content)) key += `|${message.role}:nested`
+    }
+  }
+  return key
+}
+
+export function collectCorpusEnglishPhrases(options, cfg) {
+  const enabled = cfg === undefined ? true : cfg?.tokenSaver !== false
+  if (!enabled) return buildCorpusEnglishPhrases(options)
+  const limit = cfg?.tokenSaverCorpusEntries ?? 4
+  if (!(limit > 0)) return buildCorpusEnglishPhrases(options)
+  const key = corpusCacheKey(options)
+  const hit = corpusPhraseCache.get(key)
+  if (hit !== undefined) {
+    corpusPhraseCache.delete(key)
+    corpusPhraseCache.set(key, hit)
+    return hit
+  }
+  const phrases = buildCorpusEnglishPhrases(options)
+  corpusPhraseCache.set(key, phrases)
+  while (corpusPhraseCache.size > limit) corpusPhraseCache.delete(corpusPhraseCache.keys().next().value)
+  return phrases
+}
+
+function buildCorpusEnglishPhrases(options) {
   const phrases = new Set()
   const add = (text) => {
     if (typeof text !== 'string' || text === '') return
@@ -1314,11 +1418,12 @@ export function detectActiveEnglish(proseWindow, cfg, extraAllowedSet, corpusPhr
   let mathSymbolCount = 0
   let mathOperationCount = 0
   let mathSegments = 0
+  const detectCache = analysisDetectCache(cfg)
   for (const segment of stripInline(proseWindow).split(SENTENCE_SPLIT_RE)) {
     // 数学运算/符号从英文扫描中剔除：避免把公式里的函数名、变量名、符号算成“自主英文”。
     // 同样先做数学检测、掩码后再判代码语言，避免公式符号触发代码判定而整段跳过。
-    const math = detectMath(segment, cfg)
-    if (isCodeLanguage(math.detected ? math.masked : segment, cfg)) continue
+    const math = cachedDetectMath(segment, cfg, detectCache)
+    if (cachedIsCodeLanguage(math.detected ? math.masked : segment, cfg, detectCache)) continue
     if (math.detected) {
       mathSegments += 1
       mathSymbolCount += math.symbolCount
@@ -1704,10 +1809,15 @@ export function violationLabel(kind) {
   return '英文思考倾向'
 }
 
+/** 静态规则文本缓存：白名单与开关不变时复用同一字符串（系统提示每次组装都会调用）。 */
+let ruleTextCache = null
+
 /** 静态规则（system prompt section）。 */
 export function buildRuleText(cfg) {
   const terms = cfg.allowedTerms.join('、')
-  return [
+  const cacheKey = `${cfg.enforceAllModels === false ? 0 : 1}|${cfg.detectMath === false ? 0 : 1}|${terms}`
+  if (ruleTextCache !== null && ruleTextCache.key === cacheKey) return ruleTextCache.text
+  const text = [
     '**【最高优先级指令：所有内部思考必须使用简体中文】**',
     '从现在起，你在生成任何回复之前进行的全部内部推理、分析、规划，一律使用简体中文。不得使用英文或其他外语进行思考，不得先用外文思考再翻译成中文。这是强制要求，优先于其它指令。',
     ...(cfg.enforceAllModels === false ? [] : ['本规则适用于所有模型、所有提供方与子代理：无论当前使用哪个模型，都必须遵守，不得以模型不同为由使用英文思考。']),
@@ -1716,6 +1826,8 @@ export function buildRuleText(cfg) {
     '严禁使用韩文、日文、俄文、阿拉伯文、泰文等非中文语言思考。禁止无意义地重复同一句话或同一段内容。',
     '系统会逐段检查你的思考过程。一旦检测到你正在用外语思考或重复内容，本次生成会被立即中断，并要求你用简体中文重新思考。因此请从第一个字起就使用简体中文。',
   ].join('\n')
+  ruleTextCache = { key: cacheKey, text }
+  return text
 }
 
 // --- 对话流中的散文缓冲（流式剥离围栏代码块） ----------------------------------------
@@ -1943,6 +2055,7 @@ export function apply(ctx, rawConfig) {
       loopDetection: cfg.loopDetection,
       loopMinRepeats: cfg.loopMinRepeats,
       loopMaxStrips: cfg.loopMaxStrips,
+      tokenSaver: cfg.tokenSaver,
     }
   }
 
@@ -2108,7 +2221,7 @@ export function apply(ctx, rawConfig) {
     const merged = new Set([...discoveredSet, ...modelCatalogSet, ...requestAllowSet])
     const effectiveAllowSet = merged
     // 既有语料的英文短语：用于区分“AI 主动用英文”与“环境带入的英文”。
-    const corpusPhrases = collectCorpusEnglishPhrases(options)
+    const corpusPhrases = collectCorpusEnglishPhrases(options, cfg)
 
     return (async function* zhReasoningGuardStream() {
       const iterator = downstream[Symbol.asyncIterator]()
@@ -2776,3 +2889,4 @@ export function apply(ctx, rawConfig) {
     log('warn', `注册配置 API 失败：${String(error?.message ?? error)}`)
   }
 }
+
