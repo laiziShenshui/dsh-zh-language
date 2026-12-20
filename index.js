@@ -437,6 +437,8 @@ const DEFAULTS = Object.freeze({
   tokenSaverDetectEntries: 256,
   /** 省 token：同一句段在多个窗口里重复出现时，英文分析结果按句段缓存。 */
   tokenSaverSegmentEntries: 512,
+  /** 省 token：窗口级分析结果（英文 / 主动英文 / 重复 / 外语）按窗口内容与配置缓存条数（0 关闭）。 */
+  tokenSaverAnalysisEntries: 64,
   /** 省 token：运行日志写盘合并窗口（毫秒）；0 表示每条立即写盘。 */
   logFlushMs: 1000,
 })
@@ -547,6 +549,7 @@ export function resolveConfig(raw) {
 
   const replaced = stringList(input.allowedTerms)
   const extra = stringList(input.extraAllowedTerms) ?? []
+  // 省 token：白名单字符串已去重时不再重复去重（同一数组在新 Set 里也是同样的条目）。
   cfg.allowedTerms = dedupe([...(replaced ?? DEFAULT_ALLOWED_TERMS), ...extra])
   cfg.onlyModels = stringList(input.onlyModels) ?? []
   cfg.autoAllowPluginNames = boolOr(input.autoAllowPluginNames, DEFAULTS.autoAllowPluginNames)
@@ -588,6 +591,7 @@ export function resolveConfig(raw) {
   cfg.tokenSaverCorpusEntries = numberOr(input.tokenSaverCorpusEntries, DEFAULTS.tokenSaverCorpusEntries, 0, 64)
   cfg.tokenSaverDetectEntries = numberOr(input.tokenSaverDetectEntries, DEFAULTS.tokenSaverDetectEntries, 0, 4096)
   cfg.tokenSaverSegmentEntries = numberOr(input.tokenSaverSegmentEntries, DEFAULTS.tokenSaverSegmentEntries, 0, 8192)
+  cfg.tokenSaverAnalysisEntries = numberOr(input.tokenSaverAnalysisEntries, DEFAULTS.tokenSaverAnalysisEntries, 0, 4096)
   cfg.logFlushMs = numberOr(input.logFlushMs, DEFAULTS.logFlushMs, 0, 60000)
   return cfg
 }
@@ -1205,6 +1209,38 @@ function analysisDetectCache(cfg) {
   }
 }
 
+/**
+ * 窗口级分析缓存（省 token）：流式检查每前进一个间隔就把「英文 / 主动英文 / 重复 / 外语」
+ * 在同一窗口上各跑一遍，窗口不动时（例如短间隔内没有新内容、或汇总级复检与最后一次周期检查
+ * 窗口相同）结果是纯函数的重复计算。键由窗口文本与所有影响结论的配置组成，值不可变复用，
+ * 不改变任何判定结论；条数由 tokenSaverAnalysisEntries 控制（0 关闭）。
+ */
+function analysisWindowCache(cfg) {
+  const limit = cfg?.tokenSaver === false ? 0 : (cfg?.tokenSaverAnalysisEntries ?? 64)
+  return createResultCache(limit)
+}
+
+function analysisFingerprint(cfg, allowedSet, corpusSize) {
+  return [
+    cfg.englishRatioThreshold, cfg.minConsecutiveRunChars, cfg.sentenceRatioThreshold,
+    cfg.minEnglishChars, cfg.minEnglishSentenceChars, cfg.minSentenceCjkSkeleton,
+    cfg.minCjkToSuppress, cfg.allowProperNouns, cfg.detectCodeLanguage, cfg.detectMath,
+    cfg.mathMinSymbols, cfg.codeKeywordHits, cfg.codeSyntaxDensity,
+    cfg.activeEnglishMinChars, cfg.activeEnglishOwnRatio,
+    cfg.repeatThreshold, cfg.minRepeatUnitChars, cfg.maxRepeatUnitChars,
+    cfg.loopCycleChars, cfg.loopMinRepeats, cfg.loopSimilarity, cfg.loopSimilarityMinChars,
+    cfg.detectOtherLanguages, cfg.minForeignChars,
+    allowedSet ? allowedSet.size : 0, corpusSize ?? 0,
+  ].join(",")
+}
+
+function cachedAnalysis(cache, key, compute) {
+  if (cache === undefined || !(cache.limit > 0)) return compute()
+  const hit = cache.get(key)
+  if (hit !== undefined) return hit
+  return cache.set(key, compute())
+}
+
 function cachedDetectMath(segment, cfg, cache) {
   if (cache === undefined || !(cache.math.limit > 0)) return detectMath(segment, cfg)
   const key = String(segment ?? '')
@@ -1221,12 +1257,30 @@ function cachedIsCodeLanguage(text, cfg, cache) {
   return cache.code.set(key, isCodeLanguage(text, cfg))
 }
 
+const englishAnalysisCache = createResultCache(0)
+
 export function analyzeEnglish(proseWindow, cfg, extraAllowedSet, corpusPhrases) {
   const baseSet = allowedSetFor(cfg)
   // 合并自动发现的术语（不修改缓存里的基础白名单）
   const allowedSet = (extraAllowedSet && extraAllowedSet.size > 0)
     ? new Set([...baseSet, ...extraAllowedSet])
     : baseSet
+  // 省 token：同一窗口（内容 + 影响结论的配置 + 白名单/语料规模）重复分析时直接复用结果。
+  const cacheLimit = cfg?.tokenSaver === false ? 0 : (cfg?.tokenSaverAnalysisEntries ?? 64)
+  englishAnalysisCache.limit = cacheLimit
+  const cacheKey = cacheLimit > 0
+    ? `${analysisFingerprint(cfg, allowedSet, corpusPhrases?.size)}|w|${proseWindow}`
+    : ''
+  if (cacheLimit > 0) {
+    const hit = englishAnalysisCache.get(cacheKey)
+    if (hit !== undefined) return hit
+  }
+  const result = analyzeEnglishUncached(proseWindow, cfg, allowedSet, corpusPhrases)
+  if (cacheLimit > 0) englishAnalysisCache.set(cacheKey, result)
+  return result
+}
+
+function analyzeEnglishUncached(proseWindow, cfg, allowedSet, corpusPhrases) {
   let enChars = 0
   let cjk = 0
   let enWords = 0
@@ -1245,7 +1299,9 @@ export function analyzeEnglish(proseWindow, cfg, extraAllowedSet, corpusPhrases)
   const quotedTokens = []
   let quotedChars = 0
   const detectCache = analysisDetectCache(cfg)
-  for (const segment of stripInline(proseWindow).split(SENTENCE_SPLIT_RE)) {
+  // 省 token：行内代码剥离与切句各做一次（原实现每个窗口重复构造同一字符串）。
+  const segments = stripInline(proseWindow).split(SENTENCE_SPLIT_RE)
+  for (const segment of segments) {
     // 数学运算与数学符号：只把数学片段从英文扫描中剔除，其余文字照常统计。
     // 先做数学检测再做代码语言判定：公式里的 + = ^ 等符号会让 isCodeLanguage 把整段
     // 英文句子误判为代码而整段跳过，从而绕过数学检测与日志；掩码掉数学部分后再判代码。
@@ -1435,11 +1491,29 @@ function buildCorpusEnglishPhrases(options) {
  * “主动用英文思考”；但若整段中有一句完全不含汉字、且带有英文虚词语法结构的英文句子
  * 并达到阈值，仍单独命中（见下方 pureEnglishSegment）。
  */
+const activeEnglishCache = createResultCache(0)
+
 export function detectActiveEnglish(proseWindow, cfg, extraAllowedSet, corpusPhrases) {
   const baseSet = allowedSetFor(cfg)
   const allowedSet = (extraAllowedSet && extraAllowedSet.size > 0)
     ? new Set([...baseSet, ...extraAllowedSet])
     : baseSet
+  // 省 token：与 analyzeEnglish 同理，窗口与配置不变时复用本次分析结果。
+  const cacheLimit = cfg?.tokenSaver === false ? 0 : (cfg?.tokenSaverAnalysisEntries ?? 64)
+  activeEnglishCache.limit = cacheLimit
+  const cacheKey = cacheLimit > 0
+    ? `${analysisFingerprint(cfg, allowedSet, corpusPhrases?.size)}|a|${proseWindow}`
+    : ''
+  if (cacheLimit > 0) {
+    const hit = activeEnglishCache.get(cacheKey)
+    if (hit !== undefined) return hit
+  }
+  const result = detectActiveEnglishUncached(proseWindow, cfg, allowedSet, corpusPhrases)
+  if (cacheLimit > 0) activeEnglishCache.set(cacheKey, result)
+  return result
+}
+
+function detectActiveEnglishUncached(proseWindow, cfg, allowedSet, corpusPhrases) {
   let ownChars = 0
   let quotedChars = 0
   let ownWords = 0
@@ -1453,7 +1527,9 @@ export function detectActiveEnglish(proseWindow, cfg, extraAllowedSet, corpusPhr
   let mathOperationCount = 0
   let mathSegments = 0
   const detectCache = analysisDetectCache(cfg)
-  for (const segment of stripInline(proseWindow).split(SENTENCE_SPLIT_RE)) {
+  // 省 token：同一窗口的切句结果在流式检查点被两个分析器共用，切一次即可。
+  const segments = stripInline(proseWindow).split(SENTENCE_SPLIT_RE)
+  for (const segment of segments) {
     // 数学运算/符号从英文扫描中剔除：避免把公式里的函数名、变量名、符号算成“自主英文”。
     // 同样先做数学检测、掩码后再判代码语言，避免公式符号触发代码判定而整段跳过。
     const math = cachedDetectMath(segment, cfg, detectCache)
@@ -1600,11 +1676,27 @@ export function foreignReminderFor(name) {
  * 检测文本中的非中文自然语言。
  * @returns { { isNonChinese: boolean, languages: Array<{name:string, chars:number}>, totalChars:number } }
  */
+const foreignLanguageCache = createResultCache(0)
+
 export function detectNonChineseLanguage(text, cfg) {
   const result = { isNonChinese: false, languages: [], totalChars: 0 }
   if (!cfg?.detectOtherLanguages) return result
   const str = String(text ?? '')
   if (str === '') return result
+  // 省 token：同一窗口被反复检测（流式 + 汇总级）时复用；希腊文豁免还取决于 detectMath。
+  const cacheLimit = cfg?.tokenSaver === false ? 0 : (cfg?.tokenSaverAnalysisEntries ?? 64)
+  foreignLanguageCache.limit = cacheLimit
+  const cacheKey = cacheLimit > 0 ? `${cfg.minForeignChars},${cfg.detectMath !== false}|f|${str}` : ''
+  if (cacheLimit > 0) {
+    const hit = foreignLanguageCache.get(cacheKey)
+    if (hit !== undefined) return hit
+  }
+  const computed = detectNonChineseLanguageUncached(str, cfg, result)
+  if (cacheLimit > 0) foreignLanguageCache.set(cacheKey, computed)
+  return computed
+}
+
+function detectNonChineseLanguageUncached(str, cfg, result) {
   const min = cfg.minForeignChars ?? 2
   for (const script of FOREIGN_SCRIPTS) {
     // 数学上下文里的希腊字母变量（α、β、θ、λ、μ…）是数学符号，不算希腊文思考。
@@ -1644,8 +1736,26 @@ export function normalizeForRepeat(segment) {
  * 分析原始思考尾部窗口是否在无限重复。
  * 两种模式：句子重复（窗口内同一句出现 N 次）与尾部连续重复（同一单元连续出现 N 次，含无标点的情况）。
  */
+const repetitionCache = createResultCache(0)
+
 export function analyzeRepetition(rawWindow, cfg) {
   const text = String(rawWindow ?? '')
+  // 省 token：同一窗口在同一检查点会被多次判定（流式检查 + 汇总级复检），纯函数结果直接复用。
+  const cacheLimit = cfg?.tokenSaver === false ? 0 : (cfg?.tokenSaverAnalysisEntries ?? 64)
+  repetitionCache.limit = cacheLimit
+  const cacheKey = cacheLimit > 0
+    ? `${cfg.repeatThreshold},${cfg.minRepeatUnitChars},${cfg.maxRepeatUnitChars}|${text}`
+    : ''
+  if (cacheLimit > 0) {
+    const hit = repetitionCache.get(cacheKey)
+    if (hit !== undefined) return hit
+  }
+  const result = analyzeRepetitionUncached(text, cfg)
+  if (cacheLimit > 0) repetitionCache.set(cacheKey, result)
+  return result
+}
+
+function analyzeRepetitionUncached(text, cfg) {
   const counts = new Map()
   for (const segment of text.split(SENTENCE_SPLIT_RE)) {
     const unit = normalizeForRepeat(segment)
@@ -1679,6 +1789,24 @@ export function analyzeRepetition(rawWindow, cfg) {
 }
 
 /**
+ * 循环检测用的紧凑化：只保留有意义的字符（字母/数字/汉字），忽略空白与标点并转小写，
+ * 同时记录每个紧凑字符在原文中的下标，便于删除时精确定位原始区间。
+ * 同一段文本在检测和删除里各算一遍是纯浪费，抽出来复用（结果完全相同）。
+ */
+const COMPACT_KEEP_RE = /[A-Za-z0-9\u3400-\u4dbf\u4e00-\u9fff]/
+function compactWithIndexMap(text) {
+  const compact = []
+  const indexMap = []
+  for (let i = 0; i < text.length; i++) {
+    const ch = text[i]
+    if (!COMPACT_KEEP_RE.test(ch)) continue
+    compact.push(ch.toLowerCase())
+    indexMap.push(i)
+  }
+  return { ctext: compact.join(''), indexMap }
+}
+
+/**
  * 循环思考检测：在既有重复判定之上额外支持“短周期循环”，
  * 用于捕获“读取。执行。读取。执行。”这类以短句为周期反复出现的循环思考。
  * 先按去空白的紧凑文本在尾部寻找同一单元的连续重复，命中即返回；
@@ -1692,17 +1820,7 @@ export function analyzeLoop(rawWindow, cfg) {
 
   // 去掉空白并建立紧凑坐标 → 原始坐标映射，使“读取。 执行。”与“读取。执行。”能对上，
   // 同时删除时仍能精确定位原始字符区间。
-  const compact = []
-  const indexMap = []
-  for (let i = 0; i < text.length; i++) {
-    const ch = text[i]
-    // 只保留有意义的字符（字母/数字/汉字）：忽略空白与标点，
-    // 这样“读取。执行。”与“读取，执行！”这类标点微变的循环也能识别为同一单元。
-    if (!/[A-Za-z0-9\u3400-\u4dbf\u4e00-\u9fff]/.test(ch)) continue
-    compact.push(ch.toLowerCase())
-    indexMap.push(i)
-  }
-  const ctext = compact.join('')
+  const { ctext, indexMap } = compactWithIndexMap(text)
   const n = ctext.length
   const maxUnit = Math.min(cfg.maxRepeatUnitChars, Math.floor(n / minRepeats))
   for (let unitLen = minUnit; unitLen <= maxUnit; unitLen++) {
@@ -1780,15 +1898,7 @@ export function stripLoopedTail(text, cfg) {
 
   if (analysis.unitLen > 0) {
     // 短周期/连续重复：按紧凑坐标定位原始字符区间，删除多余副本，保留第一次。
-    const compact = []
-    const indexMap = []
-    for (let i = 0; i < tail.length; i++) {
-      const ch = tail[i]
-      if (!/[A-Za-z0-9\u3400-\u4dbf\u4e00-\u9fff]/.test(ch)) continue
-      compact.push(ch.toLowerCase())
-      indexMap.push(i)
-    }
-    const ctext = compact.join('')
+    const { ctext, indexMap } = compactWithIndexMap(tail)
     const n = ctext.length
     const firstCompactStart = n - analysis.unitLen * analysis.count
     let keptEndRaw = indexMap[firstCompactStart + analysis.unitLen - 1] + 1

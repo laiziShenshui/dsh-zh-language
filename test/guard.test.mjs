@@ -671,6 +671,43 @@ await test('省 token：日志合并写盘（logFlushMs 可配置）', () => {
   assert.equal(resolveConfig({ logFlushMs: -5 }).logFlushMs, 0)
 })
 
+await test('省 token：窗口级分析缓存与关闭时结果一致（英文 / 主动英文 / 重复 / 外语）', () => {
+  const window = '先检查 the scheduler retries 逻辑：Then read the file and run the test suite again to confirm the fix. 最后总结结果。\n이 문장은 한국어입니다. 需要确认重复检测。'
+  const corpus = collectCorpusEnglishPhrases({ system: 'read the file and run the test suite' })
+  const allow = new Set(['scheduler'])
+  const keys = ['enChars', 'cjk', 'enWords', 'maxRun', 'quotedChars', 'ownStopwords', 'violated', 'ratio']
+  for (const key of keys) {
+    assert.deepEqual(
+      analyzeEnglish(window, resolveConfig({ tokenSaver: true }), allow, corpus)[key],
+      analyzeEnglish(window, resolveConfig({ tokenSaver: false }), allow, corpus)[key],
+    )
+  }
+  for (const key of ['active', 'ownChars', 'quotedChars', 'ownWords', 'ownRatio', 'ownShare', 'ownStopwords', 'cjk', 'pureEnglishSegment']) {
+    assert.deepEqual(
+      detectActiveEnglish(window, resolveConfig({ tokenSaver: true }), allow, corpus)[key],
+      detectActiveEnglish(window, resolveConfig({ tokenSaver: false }), allow, corpus)[key],
+    )
+  }
+  const repeated = '重复的句子。重复的句子。重复的句子。重复的句子。'
+  assert.deepEqual(
+    analyzeRepetition(repeated, resolveConfig({ tokenSaver: true })),
+    analyzeRepetition(repeated, resolveConfig({ tokenSaver: false })),
+  )
+  assert.deepEqual(
+    detectNonChineseLanguage(window, resolveConfig({ tokenSaver: true })),
+    detectNonChineseLanguage(window, resolveConfig({ tokenSaver: false })),
+  )
+  // 缓存命中返回同一份结果对象（不可变复用，不改变判定）
+  const cfg = resolveConfig({})
+  assert.deepEqual(analyzeRepetition(repeated, cfg), analyzeRepetition(repeated, cfg))
+})
+
+await test('省 token：窗口级缓存条数可配置', () => {
+  assert.equal(resolveConfig({}).tokenSaverAnalysisEntries, 64)
+  assert.equal(resolveConfig({ tokenSaverAnalysisEntries: 0 }).tokenSaverAnalysisEntries, 0)
+  assert.equal(resolveConfig({ tokenSaverAnalysisEntries: 99999 }).tokenSaverAnalysisEntries, 4096)
+})
+
 await test('多语言检测：纯中文不提醒', () => {
   const r = detectNonChineseLanguage('我先检查一下项目的结构和现有实现，再决定下一步修改哪些代码。', cfg)
   assert.equal(r.isNonChinese, false)
